@@ -17,6 +17,14 @@ from .load_profile import expected_profile, LOAD_PROFILE_VERSION, charging_load_
 from .consumption import household_training_history, EV_ESTIMATOR_VERSION
 
 
+# PV calibration: pool up to a week of measured production (the weather window's
+# past_days) and keep a valid prior through long dark spells.
+PV_CALIBRATION_DAYS = 7
+PV_MIN_IRRADIANCE = 200
+PV_MIN_SAMPLES = 6
+PV_PRIOR_MAX_DAYS = 45
+
+
 def intraday_solar_ratio(rows, solar, now, hours=3):
     """Measured / forecast PV over the last complete daylight hours today.
 
@@ -265,56 +273,12 @@ class Providers:
         if (
             not scale
             or scale.get("irradiance_alignment_version") != 2
-            or (now - datetime.fromisoformat(scale["fetched"])).total_seconds() > 86400
+            or (
+                now - datetime.fromisoformat(scale.get("checked") or scale["fetched"])
+            ).total_seconds()
+            > 86400
         ):
-            day = now.astimezone(PRAGUE).date() - timedelta(days=1)
-            actual = await device.power_history(day)
-            solar_samples = []
-            irradiance = {
-                datetime.fromisoformat(t).replace(tzinfo=UTC).isoformat(): float(g or 0)
-                for t, g in zip(data["time"], data["global_tilted_irradiance"])
-            }
-            for row in actual or []:
-                try:
-                    t = datetime.fromisoformat(
-                        str(row.get("time") or row["uploadTime"])
-                    )
-                    if t.tzinfo is None:
-                        t = t.replace(tzinfo=PRAGUE)
-                    # Open-Meteo irradiance is averaged over the PRECEDING hour.
-                    # Samples within 11:00-12:00 therefore use the 12:00 value.
-                    t = t.astimezone(UTC).replace(
-                        minute=0, second=0, microsecond=0
-                    ) + timedelta(hours=1)
-                    g = irradiance.get(t.isoformat(), 0)
-                    if g >= 200 and float(row["ppv"]) > 0:
-                        solar_samples.append(float(row["ppv"]) / g)
-                except (ValueError, TypeError, KeyError):
-                    continue
-            if len(solar_samples) < 6:
-                # A dark day is not evidence that panel capacity has changed.
-                # Keep a correctly aligned, bounded-age calibration without
-                # renewing its original timestamp. Never invent zero PV.
-                usable = (
-                    scale
-                    and scale.get("irradiance_alignment_version") == 2
-                    and math.isfinite(scale.get("kw", float("nan")))
-                    and scale["kw"] > 0
-                    and 0
-                    <= (now - datetime.fromisoformat(scale["fetched"])).total_seconds()
-                    <= 7 * 86400
-                )
-                if not usable:
-                    raise ValueError(
-                        "Insufficient measured solar production to calibrate PV forecast"
-                    )
-            else:
-                scale = {
-                    "fetched": now.isoformat(),
-                    "kw": statistics.median(solar_samples),
-                    "irradiance_alignment_version": 2,
-                }
-                self.store.put("pv_scale", scale)
+            scale = await self._calibrate_pv(device, data, now, scale)
         solar = {
             datetime.fromisoformat(t).replace(tzinfo=UTC).isoformat(): max(
                 0, float(g or 0)
@@ -346,6 +310,84 @@ class Providers:
                 value *= 1 + (ratio - 1) * weight
             predicted.append(value)
         return load, predicted
+
+    async def _calibrate_pv(self, device, data, now, scale):
+        """Effective PV kW per kW/m2 from recent measured production.
+
+        Pools the most recent days of the weather window (newest first) until
+        enough daylight samples exist, so one dull day does not block
+        calibration. Panel capacity does not change with the weather: when a
+        long dark spell leaves no usable evidence, a correctly aligned prior
+        calibration stays valid for PV_PRIOR_MAX_DAYS.
+        """
+        attempt = self.store.get("pv_scale_attempt")
+        prior_usable = (
+            scale
+            and scale.get("irradiance_alignment_version") == 2
+            and math.isfinite(scale.get("kw", float("nan")))
+            and scale["kw"] > 0
+            and 0
+            <= (now - datetime.fromisoformat(scale["fetched"])).total_seconds()
+            <= PV_PRIOR_MAX_DAYS * 86400
+        )
+        if (
+            not prior_usable
+            and attempt
+            and 0
+            <= (now - datetime.fromisoformat(attempt["checked"])).total_seconds()
+            < 3600
+        ):
+            # Do not re-read a week of cloud history every controller cycle.
+            raise ValueError(
+                "Insufficient measured solar production to calibrate PV forecast"
+            )
+        irradiance = {
+            datetime.fromisoformat(t).replace(tzinfo=UTC).isoformat(): float(g or 0)
+            for t, g in zip(data["time"], data["global_tilted_irradiance"])
+        }
+        pooled = []  # (irradiance, ratio)
+        for offset in range(1, PV_CALIBRATION_DAYS + 1):
+            day = now.astimezone(PRAGUE).date() - timedelta(days=offset)
+            actual = await device.power_history(day)
+            for row in actual or []:
+                try:
+                    t = datetime.fromisoformat(
+                        str(row.get("time") or row["uploadTime"])
+                    )
+                    if t.tzinfo is None:
+                        t = t.replace(tzinfo=PRAGUE)
+                    # Open-Meteo irradiance is averaged over the PRECEDING hour.
+                    # Samples within 11:00-12:00 therefore use the 12:00 value.
+                    t = t.astimezone(UTC).replace(
+                        minute=0, second=0, microsecond=0
+                    ) + timedelta(hours=1)
+                    g = irradiance.get(t.isoformat(), 0)
+                    if g >= PV_MIN_IRRADIANCE and float(row["ppv"]) > 0:
+                        pooled.append(float(row["ppv"]) / g)
+                except (ValueError, TypeError, KeyError):
+                    continue
+            if len(pooled) >= PV_MIN_SAMPLES:
+                break
+        if len(pooled) >= PV_MIN_SAMPLES:
+            scale = {
+                "fetched": now.isoformat(),
+                "kw": statistics.median(pooled),
+                "irradiance_alignment_version": 2,
+                "days": offset,
+                "samples": len(pooled),
+            }
+            self.store.put("pv_scale", scale)
+            return scale
+        if prior_usable:
+            # A dark spell is not evidence that panel capacity has changed.
+            # Keep the original timestamp; only record when we last looked.
+            scale = {**scale, "checked": now.isoformat()}
+            self.store.put("pv_scale", scale)
+            return scale
+        self.store.put("pv_scale_attempt", {"checked": now.isoformat()})
+        raise ValueError(
+            "Insufficient measured solar production to calibrate PV forecast"
+        )
 
     async def slots(self, now, device, telemetry):
         today = now.astimezone(PRAGUE).date()
