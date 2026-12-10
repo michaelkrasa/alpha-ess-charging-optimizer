@@ -1,14 +1,14 @@
 # Deliberately excludes SciPy/pandas and test tools used by legacy analysis.
 aiohttp==3.13.5
 alphaessopenapi==0.0.21
-boto3==1.43.115
-fastapi==0.151.0
-highspy==1.15.1
-httpx==0.28.1
+boto3==1.44.19
+fastapi==0.165.2
+highspy==1.16.1
+httpx==0.29.0
 mangum==0.22.0
-numpy==2.4.4
+numpy==2.5.5
 python-dotenv==1.2.4
-pyyaml==6.0.3
+pyyaml==6.0.4
 ote-cr-price-fetcher==0.1.2
 
 voluptuous==0.16.0
